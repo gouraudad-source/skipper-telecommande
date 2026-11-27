@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Télécommande - Course de Bateau</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #0f172a;
+            color: #f8fafc;
+            text-align: center;
+            padding: 15px;
+            margin: 0;
+            user-select: none;
+        }
+        .container {
+            max-width: 420px;
+            margin: 0 auto;
+            background: #1e293b;
+            padding: 20px;
+            border-radius: 16px;
+            box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+        }
+        h2 {
+            margin-top: 0;
+            color: #38bdf8;
+            font-size: 1.4rem;
+        }
+        button {
+            background-color: #0284c7;
+            color: white;
+            border: none;
+            padding: 12px 20px;
+            font-size: 16px;
+            font-weight: bold;
+            border-radius: 8px;
+            cursor: pointer;
+            width: 100%;
+            margin-bottom: 15px;
+            transition: background 0.2s;
+        }
+        button:hover {
+            background-color: #0369a1;
+        }
+        .connected {
+            background-color: #16a34a !important;
+        }
+        .connected:hover {
+            background-color: #15803d !important;
+        }
+        .control-group {
+            background: #0f172a;
+            padding: 15px;
+            border-radius: 10px;
+            margin: 15px 0;
+            text-align: left;
+        }
+        label {
+            font-weight: bold;
+            display: block;
+            margin-bottom: 12px;
+            font-size: 0.95rem;
+            color: #cbd5e1;
+        }
+        .value-display {
+            float: right;
+            color: #38bdf8;
+        }
+        input[type=range] {
+            width: 100%;
+            height: 12px;
+            border-radius: 6px;
+            outline: none;
+            cursor: pointer;
+        }
+        .status {
+            font-size: 0.9rem;
+            color: #94a3b8;
+            margin-top: 10px;
+            padding: 8px;
+            background: #0f172a;
+            border-radius: 6px;
+        }
+        /* Bouton Start / Stop moteur */
+        .btn-moteur {
+            background-color: #64748b;
+        }
+        .btn-moteur.actif {
+            background-color: #16a34a;
+        }
+        .btn-urgence {
+            background-color: #dc2626;
+            margin-top: 10px;
+        }
+        .btn-urgence:hover {
+            background-color: #b91c1c;
+        }
+    </style>
+</head>
+<body>
+
+    <div class="container">
+        <h2>⛵ Skipper - Télécommande</h2>
+        <button id="btnConnexion">Se connecter au Bateau</button>
+
+        <!-- Gouvernail : -35° à +35°, milieu à 0° avec retour automatique -->
+        <div class="control-group">
+            <label for="sliderGouvernail">Gouvernail (Safran) <span class="value-display" id="valGouvernail">0</span>°</label>
+            <input type="range" id="sliderGouvernail" min="-35" max="35" value="0">
+        </div>
+
+        <!-- Moteur / Puissance + Bouton Start/Stop -->
+        <div class="control-group">
+            <label for="sliderMoteur">Puissance Hélice <span class="value-display" id="valMoteur">0</span>%</label>
+            <input type="range" id="sliderMoteur" min="0" max="100" value="0">
+            <button class="btn-moteur" id="btnStartStop">MOTEUR : ARRÊTÉ</button>
+        </div>
+
+        <!-- Bouton d'urgence / Coupe-circuit -->
+        <button class="btn-urgence" id="btnStop">STOP URGENCE</button>
+
+        <div class="status" id="statusText">Statut : Déconnecté du bateau</div>
+        <p style="font-size:0.8rem;color:#94a3b8;line-height:1.4;">Bluetooth BLE requis. Sur Android, ouvre cette page avec Chrome depuis une adresse HTTPS.</p>
+    </div>
+
+    <script>
+        // UUIDs correspondant aux modules BLE de type HM-10 / UART BLE.
+        const SERVICE_UUID = "0000ffe0-0000-1000-8000-00805f9b34fb";
+        const CHARACTERISTIC_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb";
+
+        let bluetoothDevice = null;
+        let gattCharacteristic = null;
+        let moteurActif = false;
+        let dernierEnvoi = 0;
+        let connexionEnCours = false;
+
+        const btnConnexion = document.getElementById("btnConnexion");
+        const sliderGouvernail = document.getElementById("sliderGouvernail");
+        const sliderMoteur = document.getElementById("sliderMoteur");
+        const valGouvernail = document.getElementById("valGouvernail");
+        const valMoteur = document.getElementById("valMoteur");
+        const btnStartStop = document.getElementById("btnStartStop");
+        const statusText = document.getElementById("statusText");
+        const btnStop = document.getElementById("btnStop");
+
+        btnConnexion.addEventListener("click", toggleConnexion);
+        sliderGouvernail.addEventListener("input", mettreAJourControles);
+        sliderMoteur.addEventListener("input", mettreAJourControles);
+        btnStartStop.addEventListener("click", toggleMoteur);
+        btnStop.addEventListener("click", arretUrgence);
+
+        // Recentre le gouvernail quand l'utilisateur relâche le curseur.
+        sliderGouvernail.addEventListener("change", centrerBarreAuto);
+
+        function afficherStatut(message) {
+            statusText.textContent = "Statut : " + message;
+        }
+
+        function expliquerErreur(error) {
+            const nom = error && error.name ? error.name : "";
+            const message = error && error.message ? error.message : String(error);
+
+            if (!window.isSecureContext) {
+                return "Cette page n'est pas dans un contexte sécurisé. Ouvre-la depuis une adresse HTTPS (pas directement comme fichier téléchargé).";
+            }
+            if (!("bluetooth" in navigator)) {
+                return "Web Bluetooth n'est pas disponible dans ce navigateur. Essaie Google Chrome sur Android.";
+            }
+            if (nom === "NotFoundError") {
+                return "Aucun appareil BLE sélectionné. Vérifie que la carte est alimentée et visible, puis réessaie.";
+            }
+            if (nom === "SecurityError") {
+                return "Accès Bluetooth refusé par le navigateur ou la page. Vérifie les autorisations et utilise une page HTTPS.";
+            }
+            if (nom === "NetworkError") {
+                return "Connexion Bluetooth impossible. La carte est peut-être déjà connectée ailleurs ou hors de portée.";
+            }
+            if (nom === "NotSupportedError") {
+                return "Le service FFE0 ou la caractéristique FFE1 n'a pas été trouvé. La carte doit exposer un service BLE UART compatible.";
+            }
+            return message;
+        }
+
+        function centrerBarreAuto() {
+            sliderGouvernail.value = 0;
+            valGouvernail.textContent = "0";
+            envoyerTrameImmediate(0, obtenirPuissanceEffective());
+        }
+
+        function toggleMoteur() {
+            if (!gattCharacteristic) {
+                afficherStatut("Connecte d'abord la carte Bluetooth.");
+                return;
+            }
+            moteurActif = !moteurActif;
+            actualiserBoutonMoteur();
+            mettreAJourControles();
+        }
+
+        function actualiserBoutonMoteur() {
+            btnStartStop.textContent = moteurActif ? "MOTEUR : EN MARCHE" : "MOTEUR : ARRÊTÉ";
+            btnStartStop.classList.toggle("actif", moteurActif);
+        }
+
+        function obtenirPuissanceEffective() {
+            return moteurActif ? Number(sliderMoteur.value) : 0;
+        }
+
+        async function toggleConnexion() {
+            if (connexionEnCours) return;
+
+            if (bluetoothDevice && bluetoothDevice.gatt && bluetoothDevice.gatt.connected) {
+                bluetoothDevice.gatt.disconnect();
+                return;
+            }
+
+            if (!window.isSecureContext) {
+                afficherStatut("Erreur : ouvre cette télécommande depuis une adresse HTTPS.");
+                return;
+            }
+            if (!("bluetooth" in navigator)) {
+                afficherStatut("Erreur : Web Bluetooth indisponible. Utilise Chrome sur Android.");
+                return;
+            }
+
+            connexionEnCours = true;
+            btnConnexion.disabled = true;
+
+            try {
+                afficherStatut("Recherche de la carte BLE…");
+                bluetoothDevice = await navigator.bluetooth.requestDevice({
+                    acceptAllDevices: true,
+                    optionalServices: [SERVICE_UUID]
+                });
+
+                bluetoothDevice.addEventListener("gattserverdisconnected", onDeconnexion);
+
+                afficherStatut("Connexion à " + (bluetoothDevice.name || "la carte") + "…");
+                const server = await bluetoothDevice.gatt.connect();
+
+                afficherStatut("Recherche du service BLE…");
+                const service = await server.getPrimaryService(SERVICE_UUID);
+
+                afficherStatut("Recherche de la caractéristique…");
+                gattCharacteristic = await service.getCharacteristic(CHARACTERISTIC_UUID);
+
+                const props = gattCharacteristic.properties;
+                if (!props.write && !props.writeWithoutResponse) {
+                    throw new Error("La caractéristique FFE1 ne permet pas l'écriture.");
+                }
+
+                btnConnexion.textContent = "Déconnecter";
+                btnConnexion.classList.add("connected");
+                afficherStatut("Connecté à " + (bluetoothDevice.name || "la carte") + " — prêt.");
+                // À la connexion, on envoie toujours une commande neutre.
+                moteurActif = false;
+                sliderMoteur.value = 0;
+                sliderGouvernail.value = 0;
+                valMoteur.textContent = "0";
+                valGouvernail.textContent = "0";
+                actualiserBoutonMoteur();
+                await envoyerTrameImmediate(0, 0);
+            } catch (error) {
+                console.error("Erreur Bluetooth :", error);
+                gattCharacteristic = null;
+                afficherStatut("Erreur : " + expliquerErreur(error));
+            } finally {
+                connexionEnCours = false;
+                btnConnexion.disabled = false;
+            }
+        }
+
+        function onDeconnexion() {
+            gattCharacteristic = null;
+            moteurActif = false;
+            actualiserBoutonMoteur();
+            sliderMoteur.value = 0;
+            valMoteur.textContent = "0";
+            sliderGouvernail.value = 0;
+            valGouvernail.textContent = "0";
+            btnConnexion.textContent = "Se connecter au Bateau";
+            btnConnexion.classList.remove("connected");
+            afficherStatut("Déconnecté du bateau — moteur désarmé.");
+        }
+
+        function mettreAJourControles() {
+            const gouvernail = Number(sliderGouvernail.value);
+            const puissanceBrute = Number(sliderMoteur.value);
+            valGouvernail.textContent = String(gouvernail);
+            valMoteur.textContent = String(puissanceBrute);
+            envoyerTrame(gouvernail, obtenirPuissanceEffective());
+        }
+
+        function arretUrgence() {
+            moteurActif = false;
+            actualiserBoutonMoteur();
+            sliderMoteur.value = 0;
+            valMoteur.textContent = "0";
+            sliderGouvernail.value = 0;
+            valGouvernail.textContent = "0";
+            envoyerTrameImmediate(0, 0);
+            afficherStatut(gattCharacteristic ? "Arrêt d'urgence envoyé." : "Arrêt local effectué — carte non connectée.");
+        }
+
+        function envoyerTrame(gouvernail, moteur) {
+            const maintenant = Date.now();
+            if (maintenant - dernierEnvoi < 50) return;
+            dernierEnvoi = maintenant;
+            envoyerTrameImmediate(gouvernail, moteur);
+        }
+
+        async function envoyerTrameImmediate(gouvernail, moteur) {
+            if (!gattCharacteristic) return;
+
+            const trame = `G:${gouvernail};M:${moteur}\n`;
+            const donnees = new TextEncoder().encode(trame);
+
+            try {
+                if (gattCharacteristic.properties.writeWithoutResponse &&
+                    !gattCharacteristic.properties.write) {
+                    await gattCharacteristic.writeValueWithoutResponse(donnees);
+                } else if (gattCharacteristic.writeValue) {
+                    await gattCharacteristic.writeValue(donnees);
+                } else {
+                    await gattCharacteristic.writeValueWithResponse(donnees);
+                }
+            } catch (error) {
+                console.error("Erreur d'envoi Bluetooth :", error);
+                afficherStatut("Erreur d'envoi : " + (error.message || error));
+            }
+        }
+    </script>
+</body>
+</html>
